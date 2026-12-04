@@ -1,0 +1,213 @@
+# Parameter documentation (ANALYSIS 2026-10-08): every comment below describes what the code
+# actually does with the value (path_control_mpc.cpp + cuda_steer_control.cu, GPU path),
+# not what the original comments claimed. Search the sources for "ANALYSIS:" for the findings.
+#
+# Units used throughout:
+#   road-wheel deg     = angle of the front wheels (what the single-track model uses)
+#   steering-wheel deg = road-wheel deg * steering_angle_factor (what the car reports and receives)
+PathControlMPC:
+    ros__parameters:
+        vehicle_properties:
+            # Steering ratio. Model: delta_road = delta_wheel / steering_angle_factor.
+            # The grid search works in road-wheel deg; each candidate is multiplied by this factor
+            # (and rounded to 0.1 deg) before it is simulated and before it is sent to the car.
+            # Too large a value -> the model expects less turning than the car does.
+            steering_angle_factor: 15.6
+            # Time constant T [s] of the steering model, ONLY when control_parameters.const_pt_t is true.
+            # Each prediction step: delta += delta_t / (T + delta_t) * (command - delta)
+            # (first-order lag, no dead time, no rate limit). With T = 0.5 and delta_t = 0.05 the wheel
+            # covers ~9 % of the remaining gap per step, ~63 % after ~0.55 s.
+            # Also used (always) for the diagnostic topic "steering_error"; that has no effect on control.
+            steering_delay_pt: 0.5
+            # Upper bound [road-wheel deg] for the steering range searched. The bound actually used is
+            #   delta_max = min( atan(wheel_base * max_lateral_acceleration / v^2) [deg], max_steering_angle )
+            # 35 road-wheel deg = 546 steering-wheel deg at factor 15.6.
+            max_steering_angle: 35.0
+            # [m] Turn radius R = wheel_base / tan(delta_road), and delta_max.
+            # CHANGE (2026-10-08): this key is now actually read. Before, the code declared the top-level
+            # key "wheel_base" and always used its default 2.7 (same value, so no behaviour change).
+            wheel_base: 2.7
+        sensor_configuration:
+            # NOT READ anywhere in the code.
+            use_navsat: true
+            # geometry_msgs/PointStamped, local x/y in metres. This point is treated as the REAR AXLE
+            # by the model (the single-track model rotates about it). If the antenna/position is not
+            # at the rear axle, the model mispredicts the lateral response. See ANALYSIS in the .cu.
+            fix_topic: "local/position"
+            # std_msgs/Float64 in DEGREES, converted to rad. Used when use_calculated_heading is false.
+            # The model moves with x += v*cos(phi), y += v*sin(phi): the heading must be the
+            # mathematical angle (0 = +x axis, counter-clockwise), not a compass heading.
+            heading_topic: "local/heading"
+            # Same as heading_topic, used when use_calculated_heading is true; +180 deg while reversing.
+            calculated_heading_topic: "local/heading/calculated"
+            use_calculated_heading: false
+        control_parameters:
+            # true:  steering lag T = vehicle_properties.steering_delay_pt (constant).
+            # false: T = clamp(0.105 * v[km/h] - 2.75, 0.4, 7.75) seconds, i.e. speed dependent
+            #        (e.g. 50 km/h -> T = 2.5 s). Only affects the prediction.
+            const_pt_t: true
+            # [m/s^2] Only used to compute delta_max = atan(wheel_base * a / v^2) (see above).
+            # 15 m/s^2 is ~1.5 g, so this barely limits anything at low speed.
+            # Side effect: whenever 2 * delta_max < 2 * steps_per_direction * steps[0]
+            # (with the values below: delta_max < 20 deg, i.e. v > ~10.6 m/s = 38 km/h), the previous
+            # solution is thrown away every cycle (warm start reset to 0) and steps[0] is shrunk to
+            # delta_max / steps_per_direction. Not wrong, but the search restarts from zero each cycle.
+            max_lateral_acceleration: 15.0
+            # 0: GPU grid search (type_specific.grid_search is read)
+            # 1: CPU grid search (type_specific.grid_search_cpu is read instead)
+            type: 0
+            type_specific:
+                grid_search:
+                    # [s] Controller period (ROS wall timer, started at the first path message).
+                    # Used when general_parameters.visualize_samples is false.
+                    # The model assumes the command computed now acts from prediction step 1 on,
+                    # so this should equal delta_t.
+                    timer: 0.05
+                    # [s] Controller period when visualize_samples is true (replaces timer).
+                    viz_timer: 0.2
+                    # [s] Length of one prediction step. Also the spacing of the reference points:
+                    # reference point i lies v * delta_t * i metres along the path from the
+                    # perpendicular foot of the vehicle. Below 3.3 m/s it is replaced by
+                    # 15 m / (prediction_horizon * v) so the horizon is always at least 15 m long.
+                    # Near the end of the local path delta_t is shortened so the horizon fits the path.
+                    # CHANGE (2026-10-08): that shortened value now reaches the GPU prediction too
+                    # (before, only the reference used it).
+                    delta_t: 0.05
+                    # Number of prediction steps. Horizon = prediction_horizon * delta_t
+                    # (here 5 s, i.e. 50 m at 36 km/h). Max 1024 (size of the constant-memory arrays
+                    # c_x_ref/c_y_ref); CHANGE (2026-10-08): a larger value now stops the node at start
+                    # instead of overflowing silently. Steps 1..N-2 use the running costs, step N-1 the terminal costs.
+                    prediction_horizon: 100
+                    # NOT READ (the code reads general_parameters.debug, which is never used either).
+                    debug: false
+                    # Grid-search step sizes in ROAD-WHEEL deg, one search iteration per entry
+                    # (7 entries -> 7 * 10^4 simulated trajectories per control cycle).
+                    # Iteration g tests, for every control block independently,
+                    #   center + (k - steps_per_direction) * steps[g],  k = 0 .. 2*steps_per_direction-1
+                    # i.e. -5..+4 steps (asymmetric, +5 is never tested). center = best sequence of the
+                    # previous iteration (iteration 0: best sequence of the previous cycle).
+                    # Automatic corrections: shrunk to delta_max/steps_per_direction if the range is
+                    # too wide; a step larger than the previous one is replaced by 0.75 * previous.
+                    # Final resolution: last entry; the command is rounded to 0.1 steering-wheel deg
+                    # anyway (= 0.0064 road-wheel deg), so 0.006 is the finest step that still matters.
+                    steps: [4.0, 2.0, 1.0, 0.5, 0.25, 0.05, 0.006]
+                    # Grid points per direction. Each block gets 2 * steps_per_direction values,
+                    # and the number of trajectories per iteration is
+                    # (2 * steps_per_direction) ^ number_control_candidates = 10^4 here.
+                    steps_per_direction: 5
+                    # Number of piecewise-constant steering commands ("blocks") over the horizon.
+                    # Block j holds for prediction steps [j*N/n, (j+1)*N/n): here 25 steps = 1.25 s each.
+                    # Exceptions: step 0 keeps the measured steering angle, step 1 uses the command
+                    # sent in the previous cycle (one-cycle delay). The command actually sent is the
+                    # value of block 0.
+                    # ANALYSIS: block 0 is the best CONSTANT command for the next ~1.25 s, so it already
+                    # contains a share of a curve that starts within 1.25 s (turns in early -> cuts the
+                    # curve) and of the straight after it (unwinds early -> drifts out at the exit).
+                    # Simulated with a perfect model (10 m/s, R = 40 m): +0.50 m inside at entry, -0.48 m
+                    # outside at exit. Non-uniform blocks (0.4/0.75/1.25/2.5 s, same thread count):
+                    # +0.06/-0.07 m. The layout is set with block_starts below.
+                    # Increasing this value costs exponentially (10^n threads).
+                    number_control_candidates: 4
+                    # CHANGE (2026-10-08): first prediction step of each block (needs exactly
+                    # number_control_candidates entries, starting with 0, strictly increasing, < horizon).
+                    # Empty list or key missing = the old equal blocks (25 steps each).
+                    # Why [0, 10, 25, 50]: blocks of 0.4 / 0.75 / 1.25 / 2.5 s. The sent command (block 0)
+                    # now looks only 0.4 s ahead instead of 1.25 s, so it no longer steers into a curve
+                    # early or unwinds early; the long last block still covers the far horizon.
+                    # Same 10^4 trajectories, so no extra GPU time.
+                    # Simulated (1:1 port, perfect model, R = 40 m, lateral offset entry / exit):
+                    #    5 m/s: +0.13/-0.12 m -> +0.03/-0.03 m
+                    #   10 m/s: +0.50/-0.48 m -> +0.07/-0.08 m
+                    #   15 m/s: +1.08/-0.84 m -> +0.18/-0.17 m
+                    # Rejected: [0,15,35,60] (smoother but +0.17/-0.17 m at 10 m/s),
+                    #           [0,4,12,40] (block 0 too short to affect the cost -> chaotic command).
+                    # Not yet tested on the car.
+                    block_starts: [0, 10, 25, 50]
+                    cost_function:
+                        # Total cost of one trajectory, summed over prediction steps i = 1 .. N-1:
+                        #   i < N-1: a      * |e_lat_i|^b + d      * |e_psi_i| + c * |delta_i - delta_(i-1)|
+                        #   i = N-1: term_a * |e_xy_i|^b  + term_d * |e_psi_i| + c * |delta_i - delta_(i-1)|
+                        # e_lat_i: distance [m] of the predicted position perpendicular to the reference
+                        #          segment ref[i-1] -> ref[i] (pure lateral error).
+                        # e_xy_i:  full Euclidean distance [m] to ref[i] (lateral AND longitudinal).
+                        # e_psi_i: angle [rad] between the reference segment and the predicted heading.
+                        # delta:   modelled steering-WHEEL angle [deg] after the lag (not the command),
+                        #          so c penalises how fast the modelled wheel moves.
+                        # ANALYSIS: the predicted position compared with ref[i] is the one after i+1
+                        # steps (one step ahead of ref[i]); with a lateral-only error this hardly
+                        # matters, in the terminal Euclidean term it adds a constant v*delta_t offset.
+                        # Weight of the lateral error [1/m^b], steps 1..N-2.
+                        a: 1.0
+                        # Integer exponent of the lateral/terminal distance (powf). 1 = absolute error
+                        # (L1), 2 = squared error (punishes large errors more, small ones less).
+                        b: 1
+                        # Weight of steering movement [1/steering-wheel deg] per step. 0 = steering
+                        # costs nothing; the result is still smooth only because of the coarse blocks.
+                        # CHANGE (2026-10-08): 0.0 -> 0.02. Why: with the shorter first block (block_starts)
+                        # the command gets rougher; c = 0.02 halves that without costing accuracy.
+                        # Simulated mean command change per cycle [steering-wheel deg], 10 m/s:
+                        #   old blocks c=0: 0.72 | new blocks c=0: 4.00 | c=0.005: 2.77 | c=0.02: 1.87
+                        # Lateral error with c=0.02 is the same as with c=0 (+0.07/-0.08 vs +0.06/-0.07 m).
+                        # At 15 m/s the command is still ~3.5x rougher than before (3.76 vs 1.06 deg/cycle);
+                        # if that is noticeable on the car, raise c (0.05 untested).
+                        c: 0.02
+                        # Weight of the heading error [1/rad], steps 1..N-2. 1 rad (57 deg) costs as
+                        # much as 1 m lateral error, so heading barely counts.
+                        d: 1.0
+                        # Weight of the terminal Euclidean distance (last step only).
+                        term_a: 10.0
+                        # Weight of the terminal heading error (last step only).
+                        term_d: 10.0
+                # Only read when control_parameters.type is 1 (CPU implementation, not analysed).
+                grid_search_cpu:
+                    timer: 0.05
+                    viz_timer: 0.2
+                    delta_t: 0.05
+                    prediction_horizon: 100 #max 1024
+                    debug: false
+                    steps: [4.0, 2.0, 1.0, 0.5, 0.25, 0.05, 0.006]
+                    steps_per_direction: 5
+                    number_control_candidates: 2
+                    # Prints every grid shift/step-size correction to the console. Also read for
+                    # type 0 under grid_search (missing there -> default false).
+                    print_shifts: false
+                    cost_function:
+                        a: 1.0
+                        b: 1
+                        c: 0.00000
+                        d: 0.0
+                        term_a: 0.0
+                        term_d: 0.0
+        general_parameters:
+            # ANALYSIS: NOT just visualisation. true switches the GPU path to a DIFFERENT controller
+            # (SteerControl::grid_search instead of grid_search_efficient): other cost kernel
+            # (calculate_x_costs, with a 1.35 m reference-point shift), no output rounding, no step-size
+            # shrinking, clamp against max_steering_angle instead of delta_max, and viz_timer instead
+            # of timer. Behaviour seen with true is not the behaviour of the normal controller.
+            visualize_samples: false
+            # Console output only.
+            print_steering_sequence: false
+            print_local_position: true
+            print_old_and_new_steering_angle: true
+# The sections below belong to other nodes (not part of this package).
+MapCreator:
+    ros__parameters:
+        dimensions: 3
+        map: cm_gerade_3d.geojson
+MapPublisher:
+    ros__parameters:
+        dimensions: 3
+        map: cm_curves_3d_neu.geojson
+velocity_calculator:
+    ros__parameters:
+        gps_fix: "gps/fix"
+        heading: "gps/heading"
+        max_velocity: 70.0
+        min_look_ahead_distance: 20.0
+        look_ahead_factor: 2.0
+        number_road_segemnts: 30
+        friction_coefficient: 0.5
+        comfort_acceleration: 1.75
+        deceleration_offset: 0.5
+        print_max_velocities: true
+        timer: 0.2
